@@ -39,6 +39,63 @@ The run's **summary page** shows the published digest and the commands to verify
 | SBOM | (none) | syft SPDX, cosign attestation |
 | Provenance | (none) | SLSA via GitHub attestations |
 
+## Reading the workflow files
+
+Every workflow has the same shape:
+
+```yaml
+on:            # WHEN it runs (push, PR, manual button)
+permissions:   # WHAT the run may do (push images, get a signing identity)
+jobs:
+  build:
+    runs-on: ubuntu-latest   # a fresh, throwaway Linux VM from GitHub
+    steps:                   # run top to bottom; any failure stops the run
+      - uses: some/action@…  # a prebuilt step someone else published
+      - run: shell commands  # your own shell commands
+```
+
+Most of the length comes from two patterns that are safe to skim:
+
+- **Commit hashes on actions.** `actions/checkout@3d3c42e… # v7.0.1` means the same as `actions/checkout@v7.0.1`. A tag can be moved to point at different code, but a commit hash can't. Read the comment.
+- **`if: github.event_name != 'pull_request'`** means "skip this step on PRs." GitHub has no way to apply one condition to a group of steps, so it's repeated on every publish step.
+
+### build-caddy.yml, step by step
+
+**Half 1: prove it's safe.** Runs on every PR and push.
+
+| Step | What it does |
+|---|---|
+| checkout | Copies the repo onto the VM |
+| Compute image name | Builds `ghcr.io/<owner>/<repo>/caddy-cloudflare`. GHCR requires lowercase, so it lowercases the name. |
+| Set up Buildx | Turns on Docker's modern builder |
+| Build (load locally) | Builds the amd64 image and keeps it on the VM. Nothing is published. |
+| Scan (grype) | **The gate.** Fails the run on any High/Critical CVE that has a fix. |
+| Smoke test | Runs the container. Checks the Cloudflare plugin is loaded, Caddy answers HTTP, it runs as uid 65532, and there's no `/bin/sh`. |
+
+**Half 2: publish and prove where it came from.** Runs on pushes to `main` only.
+
+| Step | What it does |
+|---|---|
+| Log in to GHCR | Uses the token GitHub gives every run automatically. There's no stored secret. |
+| Build and push | Builds again for amd64 and arm64 (mostly from cache) and pushes. Outputs the **digest** that every later step uses. |
+| Install cosign, Keyless sign | Signs the digest. GitHub vouches for "this repo's workflow on `main`" through OIDC, so there's no private key to store or leak. This is why `permissions` includes `id-token: write`. |
+| Generate SBOM, Attest SBOM | Lists every package in the image, then signs that list and attaches it to the image |
+| SLSA provenance | Attaches a signed record of which repo, commit and workflow built the image |
+| Verify | Checks the signature, SBOM and provenance the way someone pulling the image would. Any failure fails the run. |
+| Job summary | Writes the digest and verify commands to the run's summary page |
+
+Why it builds twice: the image is scanned on the VM *before* anything is pushed, so a vulnerable image never reaches GHCR. The second build adds arm64 and pushes.
+
+### compare-bases.yml, step by step
+
+Checkout → build the Chainguard image → build the Alpine image → check both run and include the Cloudflare plugin → install grype and syft → run [scripts/compare-images.py](scripts/compare-images.py), which writes the table to the summary page → upload the raw JSON reports.
+
+### Housekeeping settings
+
+- `concurrency` cancels an older run on the same branch when a newer one starts.
+- `timeout-minutes` stops a run that hangs.
+- `persist-credentials: false` keeps the git token from being left on the VM.
+
 ## Pinning and patching
 
 - **Base images** are pinned by digest in both Dockerfiles.
@@ -68,6 +125,22 @@ How to read the numbers:
 - **OS-package CVEs** come from the base image. This is the number Chainguard changes.
 - **Go-module CVEs** are in the Caddy program and are the same on any base. Bumping Caddy or its dependencies fixes them; changing the base doesn't.
 - **Attack surface** is reported too: package count, and whether a shell and package manager are present.
+
+### Results (run of 2026-12-05)
+
+From [compare-bases run 47481205261](https://github.com/cdrobey/caddy-secure/actions/runs/47481205261). Rerun the workflow for current numbers. The vulnerability database changes daily.
+
+| | Alpine | Chainguard | Docker Hub `caddy:latest` |
+|---|---|---|---|
+| **Unique CVEs** | **8** (4 High) | **5** (1 High) | **26** (1 Critical, 13 High) |
+| In OS packages (base image) | 3 | **0** | 17 |
+| In Caddy binary (Go modules) | 5 | 5 | 9 |
+| OS packages | 18 | 3 | 32 |
+| Shell / package manager | yes / yes | **no / no** | yes / yes |
+
+- **The base image accounts for the whole Alpine vs Chainguard gap.** Alpine's 3 extra CVEs are all High, all in busybox, and none has a fix yet. Chainguard's base has none.
+- **The 5 shared CVEs are in Caddy's own dependencies,** so no base image removes them. The High one is in `go-jose/v3` and has no fix yet. The 2 Mediums in OpenTelemetry have fixes and could be patched with `--replace`.
+- **The official image's 26 CVEs** come mostly from an older Alpine (3.24.4) with an unpatched OpenSSL.
 
 ## Run the image
 
