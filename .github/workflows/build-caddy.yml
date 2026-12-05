@@ -1,0 +1,188 @@
+name: build-caddy
+
+# Source -> build (xcaddy on Chainguard) -> scan gate -> smoke test
+#   -> push by digest -> keyless sign -> SBOM + SLSA provenance -> verify.
+# PRs run everything up to and including the gate and smoke test, but never
+# push, sign or attest.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  LOCAL_TAG: caddy-cloudflare:ci
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write        # push to GHCR
+      id-token: write        # OIDC for keyless cosign + provenance
+      attestations: write    # GitHub attestation store
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute image name (GHCR requires lowercase)
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}/caddy-cloudflare" >> "$GITHUB_ENV"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # ---- 1. Build locally (nothing leaves the runner until it passes) ----
+      - name: Build (amd64, load into local daemon)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.LOCAL_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ---- 2. Gate: fail on fixable High/Critical CVEs ----------------------
+      - name: Scan image (grype) - gate on High/Critical
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ env.LOCAL_TAG }}
+          severity-cutoff: high
+          only-fixed: true
+          fail-build: true
+          output-format: table
+
+      # ---- 3. Smoke test: plugin present, serves traffic, no shell ----------
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          docker run --rm "$LOCAL_TAG" version
+          docker run --rm "$LOCAL_TAG" list-modules | grep -x 'dns.providers.cloudflare'
+
+          docker run -d --name caddy -p 8080:8080 "$LOCAL_TAG"
+          for i in $(seq 1 20); do
+            curl -fsS http://localhost:8080/healthz && break
+            sleep 1
+          done
+          curl -fsS -D - http://localhost:8080/ | tee /tmp/resp
+          grep -qi 'x-built-with' /tmp/resp
+
+          test "$(docker inspect -f '{{.Config.User}}' "$LOCAL_TAG")" = "65532:65532"
+          if docker run --rm --entrypoint /bin/sh "$LOCAL_TAG" -c true 2>/dev/null; then
+            echo "::error::runtime image unexpectedly contains a shell"; exit 1
+          fi
+          echo "no shell in runtime image (expected)"
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs caddy || true
+
+      # ---- 4. Push (main only), multi-arch, referenced by digest -----------
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (amd64 + arm64, tagged by commit SHA)
+        if: github.event_name != 'pull_request'
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          provenance: false   # SLSA provenance attached explicitly below
+          sbom: false         # SBOM generated + attested explicitly below
+
+      # ---- 5. Keyless sign (Fulcio cert from GitHub OIDC, logged in Rekor) --
+      - name: Install cosign
+        if: github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Keyless sign
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      # ---- 6. SBOM, attested with cosign ------------------------------------
+      - name: Generate SBOM (syft, SPDX)
+        if: github.event_name != 'pull_request'
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+
+      - name: Attest SBOM
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+
+      # ---- 7. SLSA build provenance -----------------------------------------
+      - name: SLSA build provenance attestation
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      # ---- 8. Verify what we just published, as a consumer would ------------
+      - name: Verify signature, SBOM attestation and provenance
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          REF="${IMAGE}@${DIGEST}"
+          ISSUER=https://token.actions.githubusercontent.com
+          cosign verify "$REF" \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer "$ISSUER" > /dev/null
+          cosign verify-attestation "$REF" --type spdxjson \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer "$ISSUER" > /dev/null
+          gh attestation verify "oci://${REF}" --repo "$GITHUB_REPOSITORY"
+
+      - name: Job summary
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Published
+
+          \`${IMAGE}@${DIGEST}\`
+
+          Signed (cosign keyless), SBOM attested (SPDX), SLSA provenance attached.
+
+          \`\`\`sh
+          cosign verify ${IMAGE}@${DIGEST} \\
+            --certificate-identity ${IDENTITY} \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          EOF

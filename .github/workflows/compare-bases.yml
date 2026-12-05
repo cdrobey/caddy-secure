@@ -1,0 +1,94 @@
+name: compare-bases
+
+# Builds the same Caddy (same versions, same Caddyfile, same user/ports) on
+# Alpine and on Chainguard, then compares CVEs and attack surface. Report only:
+# this workflow never gates, pushes or signs. Results go to the job summary.
+
+on:
+  pull_request:
+    paths: [Dockerfile, Dockerfile.alpine, Caddyfile, scripts/compare-images.py, .github/workflows/compare-bases.yml]
+  push:
+    branches: [main]
+    paths: [Dockerfile, Dockerfile.alpine, Caddyfile, scripts/compare-images.py, .github/workflows/compare-bases.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build Chainguard variant
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: caddy-chainguard:ci
+          cache-from: type=gha
+
+      - name: Build Alpine variant
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.alpine
+          platforms: linux/amd64
+          load: true
+          tags: caddy-alpine:ci
+          cache-from: type=gha,scope=alpine
+          cache-to: type=gha,scope=alpine,mode=max
+
+      - name: Sanity check both images run the same Caddy
+        run: |
+          set -euo pipefail
+          for img in caddy-chainguard:ci caddy-alpine:ci; do
+            echo "== $img"
+            docker run --rm "$img" version
+            docker run --rm "$img" list-modules | grep -x 'dns.providers.cloudflare'
+          done
+
+      - name: Install grype
+        id: grype
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Compare
+        env:
+          GRYPE_CMD: ${{ steps.grype.outputs.cmd }}
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: |
+          set -euo pipefail
+          export PATH="$(dirname "$GRYPE_CMD"):$(dirname "$SYFT_CMD"):$PATH"
+          {
+            echo "## Same Caddy build, different base image"
+            echo
+            echo "Unique CVEs (deduplicated by ID). OS-package CVEs come from the base image; Go-module CVEs are in the Caddy binary and are identical in every variant. \`official-caddy\` (the Docker Hub \`caddy:latest\` image, also Alpine-based) is included as a real-world reference."
+            echo
+            python3 -I scripts/compare-images.py --out reports \
+              alpine=docker:caddy-alpine:ci \
+              chainguard=docker:caddy-chainguard:ci \
+              official-caddy=registry:docker.io/library/caddy:latest
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload raw reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cve-comparison
+          path: reports/

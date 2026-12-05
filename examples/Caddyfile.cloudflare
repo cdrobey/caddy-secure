@@ -1,0 +1,18 @@
+# Real certificate via ACME DNS-01 against Cloudflare. No inbound port 80
+# needed for the challenge. Token needs Zone.Zone:Read + Zone.DNS:Edit.
+#
+#   docker run --rm -p 443:8443 -e CF_API_TOKEN=... \
+#     -v "$PWD/examples/Caddyfile.cloudflare:/etc/caddy/Caddyfile:ro" \
+#     -v caddy-data:/data \
+#     ghcr.io/cdrobey/caddy-secure/caddy-cloudflare@sha256:<digest>
+{
+	http_port 8080
+	https_port 8443
+	email {env.ACME_EMAIL}
+	acme_dns cloudflare {env.CF_API_TOKEN}
+}
+
+{$SITE_DOMAIN:demo.example.com} {
+	header X-Built-With "xcaddy on Chainguard static"
+	respond "Hello from a signed, provenanced Caddy build" 200
+}

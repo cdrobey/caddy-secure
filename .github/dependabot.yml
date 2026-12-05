@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Bumps the digest-pinned Chainguard base images in the Dockerfile.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: daily
+  # Bumps the SHA-pinned GitHub Actions.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

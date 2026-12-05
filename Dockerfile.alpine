@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1
+
+# Alpine variant of ./Dockerfile, for CVE comparison only. Built to be a fair,
+# well-written Alpine image (pinned, non-root, minimal packages), not a strawman:
+# same Caddy, xcaddy and plugin versions, same Caddyfile, same ports and user.
+# The only intended difference is the base image.
+
+# ---- build stage: official Go on Alpine ------------------------------------
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+
+ARG XCADDY_VERSION=v0.4.7
+ARG CADDY_VERSION=v2.11.9
+ARG CLOUDFLARE_DNS_VERSION=v0.2.4
+# Caddy v2.11.9 pins dependency versions with fixed High CVEs
+# (GO-2026-6865, GO-2026-6860). Bump them at build time; drop these once
+# upstream Caddy picks up the fixes.
+ARG COMPRESS_VERSION=v1.20.2
+ARG XNET_VERSION=v0.62.0
+ARG TARGETOS
+ARG TARGETARCH
+
+RUN apk add --no-cache git
+ENV CGO_ENABLED=0 \
+    GOBIN=/usr/local/bin
+
+RUN go install github.com/caddyserver/xcaddy/cmd/xcaddy@${XCADDY_VERSION}
+RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} xcaddy build ${CADDY_VERSION} \
+      --with github.com/caddy-dns/cloudflare@${CLOUDFLARE_DNS_VERSION} \
+      --replace github.com/klauspost/compress=github.com/klauspost/compress@${COMPRESS_VERSION} \
+      --replace golang.org/x/net=golang.org/x/net@${XNET_VERSION} \
+      --output /out/caddy
+
+# ---- runtime stage: Alpine ----------------------------------------------------
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+
+# Same extra packages the official caddy image adds.
+RUN apk add --no-cache ca-certificates mailcap \
+ && addgroup -S -g 65532 nonroot \
+ && adduser -S -D -H -u 65532 -G nonroot nonroot \
+ && mkdir -p /config /data \
+ && chown 65532:65532 /config /data
+
+COPY --from=build /out/caddy /usr/bin/caddy
+COPY Caddyfile /etc/caddy/Caddyfile
+
+ENV XDG_CONFIG_HOME=/config \
+    XDG_DATA_HOME=/data
+
+USER 65532:65532
+EXPOSE 8080 8443
+
+ENTRYPOINT ["/usr/bin/caddy"]
+CMD ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

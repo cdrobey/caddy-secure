@@ -1,0 +1,14 @@
+# Default config baked into the image: a plain-HTTP smoke-test endpoint.
+# For real TLS via Cloudflare DNS-01, mount examples/Caddyfile.cloudflare
+# over /etc/caddy/Caddyfile (see README).
+{
+	http_port 8080
+	https_port 8443
+	auto_https off
+}
+
+:8080 {
+	header X-Built-With "xcaddy on Chainguard static"
+	respond /healthz "ok" 200
+	respond "caddy-cloudflare is running" 200
+}
