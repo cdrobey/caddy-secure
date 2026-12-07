@@ -36,7 +36,7 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} xcaddy build ${CADDY_VERSION} \
 RUN mkdir -p /out/config /out/data
 
 # ---- runtime stage: Chainguard static (no shell, no package manager) --------
-FROM cgr.dev/chainguard/static:latest@sha256:218b3cb8fca3cd3a092905bf31228eaa4f1f9e5c3034ebfb3939e2661b2fec44
+FROM cgr.dev/chainguard/static:latest@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80
 
 ARG CADDY_VERSION=v2.11.9
 LABEL org.opencontainers.image.title="caddy-cloudflare" \
