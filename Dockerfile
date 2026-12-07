@@ -5,7 +5,7 @@
 # module versions are pinned via ARGs so the build is reproducible.
 
 # ---- build stage: Chainguard Go toolchain, cross-compiles natively ----------
-FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/go:latest@sha256:a511fcd77dfae89e28cea07d9febda45a03bd3e762489e848d8a49fa6eaa8200 AS build
+FROM --platform=$BUILDPLATFORM cgr.dev/chainguard/go:latest@sha256:9627260e1270e26bb6b786a4a203dee47fd58092ea11f84ff7d92ebf6d8ba3cd AS build
 
 ARG XCADDY_VERSION=v0.4.7
 ARG CADDY_VERSION=v2.11.9
